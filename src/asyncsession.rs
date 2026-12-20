@@ -10,8 +10,13 @@ use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr};
 use tokio::net::{ToSocketAddrs, UdpSocket, lookup_host};
 
 /// Connected datagram transport. Each operation transfers one complete datagram.
+///
+/// Dropping a pending operation must release its borrow and allow another
+/// operation in the same direction. A sent request may still receive a reply.
 pub trait DatagramTransport: Send + Sync {
+    /// Return the full datagram length on success.
     fn send(&self, data: &[u8]) -> impl Future<Output = io::Result<usize>> + Send;
+    /// Return the number of bytes written into the buffer.
     fn recv(&self, buffer: &mut [u8]) -> impl Future<Output = io::Result<usize>> + Send;
 }
 
@@ -234,14 +239,11 @@ impl<T: DatagramTransport> TransportSession<T> {
     }
 
     async fn send_and_recv<'a>(socket: &T, pdu: &pdu::Buf, out: &'a mut [u8]) -> Result<&'a [u8]> {
-        if let Ok(_pdu_len) = socket.send(pdu).await {
-            match socket.recv(out).await {
-                Ok(len) => Ok(&out[..len]),
-                Err(_) => Err(Error::Receive),
-            }
-        } else {
-            Err(Error::Send)
+        if socket.send(pdu).await.map_err(|_| Error::Send)? != pdu.len() {
+            return Err(Error::Send);
         }
+        let len = socket.recv(out).await.map_err(|_| Error::Receive)?;
+        out.get(..len).ok_or(Error::Receive)
     }
 
     pub async fn get(&mut self, oid: &Oid<'_>) -> Result<Pdu<'_>> {
@@ -509,6 +511,37 @@ mod transport_tests {
             let response = self.0.lock().unwrap();
             buffer[..response.len()].copy_from_slice(&response);
             Ok(response.len())
+        }
+    }
+
+    #[test]
+    fn invalid_transport_lengths() {
+        struct InvalidLength {
+            short_send: bool,
+        }
+
+        impl DatagramTransport for InvalidLength {
+            async fn send(&self, data: &[u8]) -> io::Result<usize> {
+                Ok(if self.short_send {
+                    data.len() - 1
+                } else {
+                    data.len()
+                })
+            }
+
+            async fn recv(&self, buffer: &mut [u8]) -> io::Result<usize> {
+                assert!(!self.short_send);
+                Ok(buffer.len() + 1)
+            }
+        }
+
+        let oid = Oid::from(&[1, 3, 6, 1, 2, 1, 1, 1, 0]).unwrap();
+        for (short_send, expected) in [(true, Error::Send), (false, Error::Receive)] {
+            let mut session =
+                TransportSession::from_transport_v2c(InvalidLength { short_send }, b"public", 1);
+            let mut cx = Context::from_waker(Waker::noop());
+            assert!(matches!(pin!(session.get(&oid)).poll(&mut cx),
+                Poll::Ready(Err(err)) if err == expected));
         }
     }
 
