@@ -1,14 +1,34 @@
-use std::{
-    io,
-    net::{Ipv4Addr, Ipv6Addr, SocketAddr},
-    num::Wrapping,
-};
+use std::{future::Future, io, num::Wrapping};
 
 use crate::{
     BUFFER_SIZE, Error, MessageType, Oid, Result, Value, Version,
     pdu::{self, Pdu},
 };
+#[cfg(feature = "tokio")]
+use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr};
+#[cfg(feature = "tokio")]
 use tokio::net::{ToSocketAddrs, UdpSocket, lookup_host};
+
+/// Connected datagram transport. Each operation transfers one complete datagram.
+pub trait DatagramTransport: Send + Sync {
+    fn send(&self, data: &[u8]) -> impl Future<Output = io::Result<usize>> + Send;
+    fn recv(&self, buffer: &mut [u8]) -> impl Future<Output = io::Result<usize>> + Send;
+}
+
+#[cfg(feature = "tokio")]
+impl DatagramTransport for UdpSocket {
+    async fn send(&self, data: &[u8]) -> io::Result<usize> {
+        UdpSocket::send(self, data).await
+    }
+
+    async fn recv(&self, buffer: &mut [u8]) -> io::Result<usize> {
+        UdpSocket::recv(self, buffer).await
+    }
+}
+
+/// SNMP session using the Tokio UDP transport.
+#[cfg(feature = "tokio")]
+pub type AsyncSession = TransportSession<UdpSocket>;
 
 #[cfg(feature = "v3")]
 use crate::v3;
@@ -20,9 +40,9 @@ use crate::v3;
 /// queued on the socket; the next operation rejects a mismatched ID with
 /// [`Error::RequestIdMismatch`] rather than returning data for another request.
 /// This client does not automatically skip stale replies or retry operations.
-pub struct AsyncSession {
+pub struct TransportSession<T: DatagramTransport> {
     version: Version,
-    socket: UdpSocket,
+    socket: T,
     community: Vec<u8>,
     req_id: Wrapping<i32>,
     send_pdu: pdu::Buf,
@@ -34,7 +54,8 @@ pub struct AsyncSession {
     security: Option<v3::Security>,
 }
 
-impl AsyncSession {
+#[cfg(feature = "tokio")]
+impl TransportSession<UdpSocket> {
     pub async fn new_v1<SA>(
         destination: SA,
         community: &[u8],
@@ -99,7 +120,37 @@ impl AsyncSession {
                 ));
             }
         };
-        Ok(Self {
+        Ok(Self::from_transport(
+            version,
+            socket,
+            community,
+            starting_req_id,
+        ))
+    }
+}
+
+impl<T: DatagramTransport> TransportSession<T> {
+    /// Create an SNMPv1 session over an already connected transport.
+    pub fn from_transport_v1(socket: T, community: &[u8], starting_req_id: i32) -> Self {
+        Self::from_transport(Version::V1, socket, community, starting_req_id)
+    }
+
+    /// Create an SNMPv2c session over an already connected transport.
+    pub fn from_transport_v2c(socket: T, community: &[u8], starting_req_id: i32) -> Self {
+        Self::from_transport(Version::V2C, socket, community, starting_req_id)
+    }
+
+    /// Create an SNMPv3 session over an already connected transport.
+    #[cfg(feature = "v3")]
+    pub fn from_transport_v3(socket: T, starting_req_id: i32, security: v3::Security) -> Self {
+        let mut session = Self::from_transport(Version::V3, socket, &[], starting_req_id);
+        session.community.clone_from(&security.username);
+        session.security = Some(security);
+        session
+    }
+
+    fn from_transport(version: Version, socket: T, community: &[u8], starting_req_id: i32) -> Self {
+        Self {
             version,
             socket,
             community: community.to_vec(),
@@ -112,7 +163,7 @@ impl AsyncSession {
             recv_buf: vec![0u8; BUFFER_SIZE].into_boxed_slice(),
             #[cfg(feature = "v3")]
             security: None,
-        })
+        }
     }
 
     /// Returns the version of the session, e.g. Version::V1.
@@ -182,11 +233,7 @@ impl AsyncSession {
         }
     }
 
-    async fn send_and_recv<'a>(
-        socket: &UdpSocket,
-        pdu: &pdu::Buf,
-        out: &'a mut [u8],
-    ) -> Result<&'a [u8]> {
+    async fn send_and_recv<'a>(socket: &T, pdu: &pdu::Buf, out: &'a mut [u8]) -> Result<&'a [u8]> {
         if let Ok(_pdu_len) = socket.send(pdu).await {
             match socket.recv(out).await {
                 Ok(len) => Ok(&out[..len]),
@@ -315,7 +362,7 @@ impl AsyncSession {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "tokio"))]
 mod cancellation_tests {
     use super::*;
     use std::time::Duration;
@@ -421,5 +468,69 @@ mod cancellation_tests {
                 assert_eq!(response.req_id, i32::MIN + 1);
             }
         })).await.expect("local UDP regression test timed out");
+    }
+}
+
+#[cfg(test)]
+mod transport_tests {
+    use super::*;
+    use std::{
+        pin::pin,
+        sync::Mutex,
+        task::{Context, Poll, Waker},
+    };
+
+    struct MockTransport(Mutex<Vec<u8>>);
+
+    impl DatagramTransport for MockTransport {
+        async fn send(&self, data: &[u8]) -> io::Result<usize> {
+            let request = Pdu::from_bytes(data).unwrap();
+            assert_eq!(request.message_type, MessageType::GetRequest);
+            let mut response = pdu::Buf::default();
+            let oid = Oid::from(&[1, 3, 6, 1, 2, 1, 1, 1, 0]).unwrap();
+            pdu::build(
+                request.version().unwrap(),
+                request.community,
+                crate::snmp::MSG_RESPONSE,
+                request.req_id,
+                &[(&oid, Value::Integer(42))],
+                0,
+                0,
+                &mut response,
+                #[cfg(feature = "v3")]
+                None,
+            )
+            .unwrap();
+            *self.0.lock().unwrap() = response.to_vec();
+            Ok(data.len())
+        }
+
+        async fn recv(&self, buffer: &mut [u8]) -> io::Result<usize> {
+            let response = self.0.lock().unwrap();
+            buffer[..response.len()].copy_from_slice(&response);
+            Ok(response.len())
+        }
+    }
+
+    #[test]
+    fn custom_transport_get() {
+        let mut session = TransportSession::from_transport_v2c(
+            MockTransport(Mutex::new(Vec::new())),
+            b"public",
+            42,
+        );
+        let oid = Oid::from(&[1, 3, 6, 1, 2, 1, 1, 1, 0]).unwrap();
+        let mut future = pin!(session.get(&oid));
+        let mut cx = Context::from_waker(Waker::noop());
+        match future.as_mut().poll(&mut cx) {
+            Poll::Ready(Ok(response)) => {
+                assert_eq!(response.req_id, 42);
+                assert!(matches!(
+                    response.varbinds.clone().next(),
+                    Some((_, Value::Integer(42)))
+                ));
+            }
+            other => panic!("unexpected result: {other:?}"),
+        }
     }
 }
