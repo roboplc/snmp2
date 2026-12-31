@@ -3,9 +3,9 @@ name = "snmp2"
 version = "0.5.3"
 edition = "2024"
 description = "SNMP v1/v2/v3 sync/async client library with traps and MIB support"
-authors = ["Serhij S. <div@altertech.com>"]
+authors = ["Serhij S. <s@g5.is>"]
 license = "MIT OR Apache-2.0"
-repository = "https://github.com/roboplc/snmp2"
+repository = "https://github.com/velortechnologies/snmp2"
 readme = "README.md"
 keywords = ["networking", "snmp", "monitoring"]
 

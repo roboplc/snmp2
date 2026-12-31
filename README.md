@@ -1,16 +1,16 @@
 <h2>
-  RUST-SNMP
+  snmp2
   <a href="https://crates.io/crates/snmp2"><img alt="crates.io page" src="https://img.shields.io/crates/v/snmp2.svg"></img></a>
   <a href="https://docs.rs/snmp2"><img alt="docs.rs page" src="https://docs.rs/snmp2/badge.svg"></img></a>
-  <a href="https://github.com/roboplc/snmp2/actions/workflows/ci.yml">
-    <img alt="GitHub Actions CI" src="https://github.com/roboplc/snmp2/actions/workflows/ci.yml/badge.svg"></img>
+  <a href="https://github.com/velortechnologies/snmp2/actions/workflows/ci.yml">
+    <img alt="GitHub Actions CI" src="https://github.com/velortechnologies/snmp2/actions/workflows/ci.yml/badge.svg"></img>
   </a>
 </h2>
 
-Dependency-free basic SNMP v1/v2/v3 client in Rust.
+A Rust client for SNMP v1, v2c and v3 with synchronous and asynchronous
+sessions, trap handling and optional MIB support.
 
-This is a fork of the original [snmp](https://crates.io/crates/snmp) crate
-which has been abandoned long time ago.
+This crate is a fork of [snmp](https://crates.io/crates/snmp).
 
 New features added to the fork:
 
@@ -300,6 +300,11 @@ The `crypto-rust` backend does not rely on OpenSSL and is not FIPS-certified.
 ## MSRV
 
 1.90.0
+
+## Security
+
+Please [report vulnerabilities privately](https://github.com/velortechnologies/snmp2/security/advisories/new)
+rather than opening a public issue.
 
 ## Copyright
 
