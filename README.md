@@ -307,7 +307,7 @@ The `crypto-rust` backend does not rely on OpenSSL and is not FIPS-certified.
 
 Copyright 2016-2018 Hroi Sigurdsson
 
-Copyright 2024 Serhij Symonenko, [Velor Technologies](https://www.velortechnologies.com)
+Copyright 2024 [Velor Technologies](https://www.velortechnologies.com)
 
 Licensed under the [Apache License, Version
 2.0](http://www.apache.org/licenses/LICENSE-2.0) or the [MIT
