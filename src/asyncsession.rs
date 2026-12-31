@@ -1,3 +1,4 @@
+use polonius_the_crab::{polonius, polonius_return};
 use std::{future::Future, io, num::Wrapping};
 
 use crate::{
@@ -44,12 +45,13 @@ use crate::v3;
 /// does not cause the next request to reuse its ID. A late reply can still be
 /// queued on the socket; the next operation rejects a mismatched ID with
 /// [`Error::RequestIdMismatch`] rather than returning data for another request.
-/// This client does not automatically skip stale replies or retry operations.
+/// Use [`Self::set_max_skipped_responses`] to opt into skipping mismatches.
 pub struct TransportSession<T: DatagramTransport> {
     version: Version,
     socket: T,
     community: Vec<u8>,
     req_id: Wrapping<i32>,
+    max_skipped_responses: usize,
     send_pdu: pdu::Buf,
     #[cfg(not(feature = "heap_buffers"))]
     recv_buf: [u8; BUFFER_SIZE],
@@ -160,6 +162,7 @@ impl<T: DatagramTransport> TransportSession<T> {
             socket,
             community: community.to_vec(),
             req_id: Wrapping(starting_req_id),
+            max_skipped_responses: 0,
             send_pdu: pdu::Buf::default(),
             #[cfg(not(feature = "heap_buffers"))]
             #[allow(clippy::large_stack_arrays)]
@@ -192,10 +195,10 @@ impl<T: DatagramTransport> TransportSession<T> {
             let req_id = self.req_id.0;
             v3::build_init(req_id, &mut self.send_pdu);
             self.req_id += Wrapping(1);
-            if let Err(e) = Pdu::from_bytes_inner(
-                Self::send_and_recv(&self.socket, &self.send_pdu, &mut self.recv_buf).await?,
-                Some(security),
-            ) && e != Error::AuthUpdated
+            Self::send_once(&self.socket, &self.send_pdu).await?;
+            let n = Self::receive(&self.socket, &mut self.recv_buf).await?;
+            if let Err(e) = Pdu::from_bytes_inner(&self.recv_buf[..n], Some(security))
+                && e != Error::AuthUpdated
             {
                 return Err(e);
             }
@@ -238,12 +241,54 @@ impl<T: DatagramTransport> TransportSession<T> {
         }
     }
 
-    async fn send_and_recv<'a>(socket: &T, pdu: &pdu::Buf, out: &'a mut [u8]) -> Result<&'a [u8]> {
+    /// Skip up to `limit` responses with a different request ID per operation.
+    /// The default (zero) returns [`Error::RequestIdMismatch`] immediately.
+    /// Each operation sends once, including SET. Reads have no built-in deadline:
+    /// apply a timeout to the whole operation if the transport can wait indefinitely.
+    pub fn set_max_skipped_responses(&mut self, limit: usize) {
+        self.max_skipped_responses = limit;
+    }
+
+    async fn send_once(socket: &T, pdu: &pdu::Buf) -> Result<()> {
         if socket.send(pdu).await.map_err(|_| Error::Send)? != pdu.len() {
             return Err(Error::Send);
         }
-        let len = socket.recv(out).await.map_err(|_| Error::Receive)?;
-        out.get(..len).ok_or(Error::Receive)
+        Ok(())
+    }
+
+    async fn receive(socket: &T, out: &mut [u8]) -> Result<usize> {
+        let n = socket.recv(out).await.map_err(|_| Error::Receive)?;
+        if n > out.len() {
+            return Err(Error::Receive);
+        }
+        Ok(n)
+    }
+
+    async fn exchange(&mut self, req_id: i32) -> Result<Pdu<'_>> {
+        Self::send_once(&self.socket, &self.send_pdu).await?;
+        let mut remaining = self.max_skipped_responses;
+        let mut session = self;
+        loop {
+            let n = Self::receive(&session.socket, &mut session.recv_buf).await?;
+            // Only a returned PDU borrows the receive or v3 plaintext buffer.
+            // End the temporary borrow before receiving another datagram.
+            polonius!(|session| -> Result<Pdu<'polonius>> {
+                let response = match Pdu::from_bytes_inner(
+                    &session.recv_buf[..n],
+                    #[cfg(feature = "v3")]
+                    session.security.as_mut(),
+                ) {
+                    Ok(pdu) => pdu,
+                    Err(err) => polonius_return!(Err(err)),
+                };
+                match response.validate(MessageType::Response, req_id, &session.community) {
+                    Err(Error::RequestIdMismatch) if remaining > 0 => (),
+                    Err(err) => polonius_return!(Err(err)),
+                    Ok(()) => polonius_return!(Ok(response)),
+                }
+            });
+            remaining -= 1;
+        }
     }
 
     pub async fn get(&mut self, oid: &Oid<'_>) -> Result<Pdu<'_>> {
@@ -259,13 +304,7 @@ impl<T: DatagramTransport> TransportSession<T> {
             #[cfg(feature = "v3")]
             self.security.as_ref(),
         )?;
-        let resp = Pdu::from_bytes_inner(
-            Self::send_and_recv(&self.socket, &self.send_pdu, &mut self.recv_buf).await?,
-            #[cfg(feature = "v3")]
-            self.security.as_mut(),
-        )?;
-        resp.validate(MessageType::Response, req_id, &self.community)?;
-        Ok(resp)
+        self.exchange(req_id).await
     }
 
     pub async fn get_many(&mut self, oids: &[&Oid<'_>]) -> Result<Pdu<'_>> {
@@ -281,13 +320,7 @@ impl<T: DatagramTransport> TransportSession<T> {
             #[cfg(feature = "v3")]
             self.security.as_ref(),
         )?;
-        let resp = Pdu::from_bytes_inner(
-            Self::send_and_recv(&self.socket, &self.send_pdu, &mut self.recv_buf).await?,
-            #[cfg(feature = "v3")]
-            self.security.as_mut(),
-        )?;
-        resp.validate(MessageType::Response, req_id, &self.community)?;
-        Ok(resp)
+        self.exchange(req_id).await
     }
 
     pub async fn getnext(&mut self, oid: &Oid<'_>) -> Result<Pdu<'_>> {
@@ -303,13 +336,7 @@ impl<T: DatagramTransport> TransportSession<T> {
             #[cfg(feature = "v3")]
             self.security.as_ref(),
         )?;
-        let resp = Pdu::from_bytes_inner(
-            Self::send_and_recv(&self.socket, &self.send_pdu, &mut self.recv_buf).await?,
-            #[cfg(feature = "v3")]
-            self.security.as_mut(),
-        )?;
-        resp.validate(MessageType::Response, req_id, &self.community)?;
-        Ok(resp)
+        self.exchange(req_id).await
     }
 
     pub async fn getbulk(
@@ -332,13 +359,7 @@ impl<T: DatagramTransport> TransportSession<T> {
             #[cfg(feature = "v3")]
             self.security.as_ref(),
         )?;
-        let resp = Pdu::from_bytes_inner(
-            Self::send_and_recv(&self.socket, &self.send_pdu, &mut self.recv_buf).await?,
-            #[cfg(feature = "v3")]
-            self.security.as_mut(),
-        )?;
-        resp.validate(MessageType::Response, req_id, &self.community)?;
-        Ok(resp)
+        self.exchange(req_id).await
     }
 
     pub async fn set(&mut self, values: &[(&Oid<'_>, Value<'_>)]) -> Result<Pdu<'_>> {
@@ -354,13 +375,7 @@ impl<T: DatagramTransport> TransportSession<T> {
             #[cfg(feature = "v3")]
             self.security.as_ref(),
         )?;
-        let resp = Pdu::from_bytes_inner(
-            Self::send_and_recv(&self.socket, &self.send_pdu, &mut self.recv_buf).await?,
-            #[cfg(feature = "v3")]
-            self.security.as_mut(),
-        )?;
-        resp.validate(MessageType::Response, req_id, &self.community)?;
-        Ok(resp)
+        self.exchange(req_id).await
     }
 }
 
@@ -396,6 +411,10 @@ mod cancellation_tests {
         let mut packet = [0; 2048];
         let (n, peer) = agent.recv_from(&mut packet).await.unwrap();
         assert_eq!(Pdu::from_bytes(&packet[..n]).unwrap().req_id, expected_id);
+        send_response(agent, peer, reply_id, oid).await;
+    }
+
+    async fn send_response(agent: &UdpSocket, peer: SocketAddr, reply_id: i32, oid: &Oid<'_>) {
         let mut response = pdu::Buf::default();
         pdu::build(
             Version::V2C,
@@ -468,6 +487,37 @@ mod cancellation_tests {
                 );
                 let response = result.unwrap();
                 assert_eq!(response.req_id, i32::MIN + 1);
+
+                // A late reply and a higher ID must both be skipped, never
+                // accepted as the response. The agent gets only one request.
+                session.set_max_skipped_responses(2);
+                let id = i32::MIN + 2;
+                let pending = invoke(&mut session, op, &second_oid);
+                fn assert_send<T: Send>(_: &T) {}
+                assert_send(&pending);
+                let (result, ()) = tokio::join!(pending, async {
+                    let (n, peer) = agent.recv_from(&mut packet).await.unwrap();
+                    assert_eq!(Pdu::from_bytes(&packet[..n]).unwrap().req_id, id);
+                    for wrong in [i32::MAX, id + 1] {
+                        send_response(&agent, peer, wrong, &first_oid).await;
+                    }
+                    send_response(&agent, peer, id, &second_oid).await;
+                });
+                assert_eq!(result.unwrap().req_id, id);
+
+                session.set_max_skipped_responses(1);
+                let (result, ()) = tokio::join!(
+                    invoke(&mut session, op, &second_oid),
+                    async {
+                        let (n, peer) = agent.recv_from(&mut packet).await.unwrap();
+                        assert_eq!(Pdu::from_bytes(&packet[..n]).unwrap().req_id, id + 1);
+                        send_response(&agent, peer, id, &first_oid).await;
+                        send_response(&agent, peer, id, &first_oid).await;
+                    }
+                );
+                assert!(matches!(result, Err(Error::RequestIdMismatch)));
+                assert_eq!(session.req_id.0, id + 2);
+                assert_eq!(agent.try_recv_from(&mut packet).unwrap_err().kind(), io::ErrorKind::WouldBlock);
             }
         })).await.expect("local UDP regression test timed out");
     }

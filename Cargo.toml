@@ -1,6 +1,6 @@
 [package]
 name = "snmp2"
-version = "0.5.3"
+version = "0.6.0"
 edition = "2024"
 description = "SNMP v1/v2/v3 sync/async client library with traps and MIB support"
 authors = ["Serhij S. <s@g5.is>"]
@@ -16,6 +16,7 @@ features = ["full"]
 features = ["full", "tokio"]
 
 [dependencies]
+polonius-the-crab = { version = "0.6", optional = true }
 asn1-rs = "0.6"
 snmptools = { version = "^0.1.2", optional = true }
 tokio = { version = "1.47", features = ["net"], optional = true }
@@ -40,7 +41,7 @@ tokio = { version = "1", features = ["rt", "macros", "time"] }
 default = ["tokio", "crypto-rust"]
 
 mibs = ["dep:snmptools"]
-async = []
+async = ["dep:polonius-the-crab"]
 tokio = ["async", "dep:tokio"]
 v3 = []
 heap_buffers = []

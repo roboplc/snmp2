@@ -188,6 +188,15 @@ async fn get_next() {
 # }
 ```
 
+### Late responses
+
+Async sessions reserve a request ID before network I/O, even if the operation
+is cancelled. By default a mismatched reply returns `Error::RequestIdMismatch`.
+Call `session.set_max_skipped_responses(2)` to allow up to three reads per
+operation. Only mismatched request IDs trigger another read. Requests (including
+SET) are never retransmitted. Wrap the entire operation in a timeout: a packet
+limit does not bound the time spent waiting for a datagram.
+
 ## Custom asynchronous transports
 
 The `async` feature enables asynchronous SNMP sessions without requiring
