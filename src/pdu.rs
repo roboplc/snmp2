@@ -323,6 +323,7 @@ pub(crate) fn build(
     if version == Version::V3 {
         return v3::build(
             ident,
+            None,
             req_id,
             values,
             non_repeaters,
@@ -516,6 +517,8 @@ pub struct Pdu<'a> {
     pub varbinds: Varbinds<'a>,
     pub v1_trap_info: Option<V1TrapInfo<'a>>,
     #[cfg(feature = "v3")]
+    /// Incoming message ID. Preserve it for a Response or Report; new requests
+    /// receive a fresh message ID during serialization.
     pub v3_msg_id: i32,
 }
 
@@ -689,8 +692,14 @@ impl<'a> Pdu<'a> {
             let (oids, values): (Vec<Oid>, Vec<Value>) = varbind_pairs.into_iter().unzip();
             let values_ref: Vec<(&Oid, Value)> = oids.iter().zip(values).collect();
 
+            let reply_msg_id = matches!(
+                self.message_type,
+                MessageType::Response | MessageType::Report
+            )
+            .then_some(self.v3_msg_id);
             v3::build(
                 ident,
+                reply_msg_id,
                 self.req_id,
                 &values_ref,
                 self.error_status,

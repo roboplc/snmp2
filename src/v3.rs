@@ -1,4 +1,12 @@
-use std::{fmt, time::Instant};
+use std::{
+    fmt,
+    hash::{BuildHasher, RandomState},
+    sync::{
+        LazyLock,
+        atomic::{AtomicI32, Ordering},
+    },
+    time::Instant,
+};
 
 #[cfg(feature = "crypto-openssl")]
 use openssl::{
@@ -1116,6 +1124,21 @@ impl<'a> Pdu<'a> {
     }
 }
 
+// RFC 3412 §6.2: allocate message IDs independently of signed PDU request IDs.
+// Use a randomized starting point and share the sequence across session clones.
+fn next_msg_id() -> i32 {
+    static IDS: LazyLock<AtomicI32> = LazyLock::new(|| {
+        let seed = RandomState::new().hash_one(()) & 0x7fff_ffff;
+        AtomicI32::new(i32::try_from(seed).unwrap())
+    });
+    take_msg_id(&IDS)
+}
+
+fn take_msg_id(ids: &AtomicI32) -> i32 {
+    // Atomic fetch_add wraps even in debug builds. Only the low 31 bits go on the wire.
+    ids.fetch_add(1, Ordering::Relaxed) & i32::MAX
+}
+
 pub(crate) fn build_init(req_id: i32, buf: &mut Buf) {
     buf.reset();
     let mut sec_buf = Buf::default();
@@ -1143,14 +1166,16 @@ pub(crate) fn build_init(req_id: i32, buf: &mut Buf) {
             global.push_integer(3); // security_model
             global.push_octet_string(&[V3_MSG_FLAGS_REPORTABLE]); // flags
             global.push_integer(BUFFER_SIZE.try_into().unwrap()); // max_size
-            global.push_integer(req_id.into()); // msg_id
+            global.push_integer(next_msg_id().into()); // msg_id
         });
         message.push_integer(Version::V3 as i64);
     });
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn build(
     ident: u8,
+    reply_msg_id: Option<i32>,
     req_id: i32,
     values: &[(&Oid, Value)],
     non_repeaters: u32,
@@ -1158,6 +1183,10 @@ pub(crate) fn build(
     buf: &mut Buf,
     security: Option<&Security>,
 ) -> Result<()> {
+    let msg_id = reply_msg_id.unwrap_or_else(next_msg_id);
+    if msg_id < 0 {
+        return Err(Error::ValueOutOfRange);
+    }
     let security = security.ok_or(Error::AuthFailure(AuthErrorKind::SecurityNotProvided))?;
     let truncation_len = security.auth_protocol.truncation_length();
     buf.reset();
@@ -1224,7 +1253,7 @@ pub(crate) fn build(
             buf.push_integer(3); // security_model
             buf.push_octet_string(&[flags]); // flags
             buf.push_integer(BUFFER_SIZE.try_into().unwrap()); // max_size
-            buf.push_integer(req_id.into()); // msg_id
+            buf.push_integer(msg_id.into()); // msg_id
         });
         buf.push_integer(3); // version
         auth_pos = buf.len() - l0 - (sec_buf_len - auth_pos);
@@ -1292,6 +1321,30 @@ mod regression_tests {
             security.decrypt_des(&[0; 7], &[0; 8]),
             Err(Error::AuthFailure(AuthErrorKind::PayloadLengthMismatch))
         ));
+    }
+
+    #[test]
+    fn message_ids_wrap_at_31_bits() {
+        let ids = AtomicI32::new(i32::MAX);
+        assert_eq!(take_msg_id(&ids), i32::MAX);
+        assert_eq!(take_msg_id(&ids), 0);
+        assert_eq!(take_msg_id(&ids), 1);
+    }
+
+    #[test]
+    fn discovery_uses_fresh_message_ids() {
+        let read_id = || {
+            let mut buf = Buf::default();
+            build_init(-1, &mut buf);
+            let mut outer = AsnReader::from_bytes(&buf);
+            let mut msg = AsnReader::from_bytes(outer.read_raw(asn1::TYPE_SEQUENCE).unwrap());
+            assert_eq!(msg.read_asn_integer().unwrap(), 3);
+            let mut header = AsnReader::from_bytes(msg.read_raw(asn1::TYPE_SEQUENCE).unwrap());
+            let id = header.read_asn_integer().unwrap();
+            assert!((0..=i64::from(i32::MAX)).contains(&id));
+            id
+        };
+        assert_ne!(read_id(), read_id());
     }
 
     #[test]

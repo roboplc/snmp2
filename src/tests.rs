@@ -351,7 +351,7 @@ fn test_v3_pdu_to_bytes() {
 
     // Parse it to get a Pdu struct
     let mut security_parse = security.clone();
-    let pdu = Pdu::from_bytes_with_security(&buf, Some(&mut security_parse)).unwrap();
+    let mut pdu = Pdu::from_bytes_with_security(&buf, Some(&mut security_parse)).unwrap();
 
     println!("Parsed PDU: {:?}", pdu);
 
@@ -368,8 +368,18 @@ fn test_v3_pdu_to_bytes() {
     let mut security_reparse = security.clone();
     let pdu2 = Pdu::from_bytes_with_security(&bytes, Some(&mut security_reparse)).unwrap();
 
+    assert!(pdu.v3_msg_id >= 0);
+    assert_ne!(pdu2.v3_msg_id, pdu.v3_msg_id);
     assert_eq!(pdu2.req_id, 12345);
     assert_eq!(pdu2.version().unwrap(), Version::V3);
+    for kind in [MessageType::Response, MessageType::Report] {
+        pdu.message_type = kind;
+        let reply = pdu.to_bytes_with_security(Some(&security)).unwrap();
+        let mut reader = security.clone();
+        let parsed = Pdu::from_bytes_with_security(&reply, Some(&mut reader)).unwrap();
+        assert_eq!(parsed.v3_msg_id, pdu.v3_msg_id);
+        assert_eq!(parsed.req_id, pdu.req_id);
+    }
 }
 
 #[test]
