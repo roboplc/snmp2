@@ -22,10 +22,12 @@ pub mod v3;
 #[cfg(feature = "crypto-openssl")]
 pub use openssl;
 pub use syncsession::SyncSession;
-#[cfg(feature = "tokio")]
+#[cfg(feature = "async")]
 mod asyncsession;
 #[cfg(feature = "tokio")]
 pub use asyncsession::AsyncSession;
+#[cfg(feature = "async")]
+pub use asyncsession::{DatagramTransport, TransportSession};
 
 pub use pdu::Pdu;
 

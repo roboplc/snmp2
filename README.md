@@ -18,7 +18,7 @@ New features added to the fork:
 - SNMP v3 authentication (MD5, SHA1, SHA224, SHA256, SHA384, SHA512)
 - SNMP v3 privacy (DES, AES128, AES192, AES256)
 - MIBs support (requires `mibs` feature and `libnetsnmp` library installed)
-- Async session (requires `tokio` feature)
+- Async session with Tokio or a custom datagram transport
 - Crate code has been refactored and cleaned up
 - OIDs have been migrated to
   [asn1](https://docs.rs/asn1-rs/latest/asn1_rs/struct.Oid.html)
@@ -170,6 +170,8 @@ When using SNMPv3, you need to provide the security context to convert the PDU t
 ## Async session
 
 ```rust,no_run
+# #[cfg(feature = "tokio")]
+# {
 use snmp2::{AsyncSession, Value, Oid};
 
 async fn get_next() {
@@ -183,7 +185,33 @@ async fn get_next() {
         println!("myrouter sysDescr: {}", String::from_utf8_lossy(sys_descr));
     }
 }
+# }
 ```
+
+## Custom asynchronous transports
+
+The `async` feature enables asynchronous SNMP sessions without requiring
+Tokio or another specific async runtime.
+
+Implement the `DatagramTransport` trait for an already connected datagram
+transport and construct a `TransportSession` using one of:
+
+- `TransportSession::from_transport_v1`
+- `TransportSession::from_transport_v2c`
+- `TransportSession::from_transport_v3` (requires SNMPv3 support)
+
+All SNMP protocol processing, authentication and encryption are handled
+by the library. The transport is responsible for sending and receiving
+datagrams. Timeouts are handled by the caller.
+
+To enable runtime-independent asynchronous sessions with SNMPv3:
+
+```shell
+cargo add snmp2 --no-default-features --features async,crypto-rust
+```
+
+The existing `AsyncSession` API remains available through the `tokio`
+feature, which also enables the `async` feature.
 
 ## Working with MIBs
 
@@ -248,6 +276,8 @@ cargo add snmp2 --features "crypto-openssl,openssl/vendored"
 Authentication: SHA1, encryption: AES128-CFB
 
 ```rust,no_run
+# #[cfg(feature = "v3")]
+# {
 use snmp2::{SyncSession, v3, Oid};
 use std::time::Duration;
 
@@ -278,6 +308,7 @@ loop {
     println!("{} {:?}", res.version().unwrap(), res.varbinds);
     std::thread::sleep(Duration::from_secs(1));
 }
+# }
 ```
 
 ## Building (`crypto-openssl`)

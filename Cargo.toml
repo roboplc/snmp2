@@ -40,7 +40,8 @@ tokio = { version = "1", features = ["rt", "macros", "time"] }
 default = ["tokio", "crypto-rust"]
 
 mibs = ["dep:snmptools"]
-tokio = ["dep:tokio"]
+async = []
+tokio = ["async", "dep:tokio"]
 v3 = []
 heap_buffers = []
 full = ["mibs", "tokio", "v3", "crypto-rust"]
